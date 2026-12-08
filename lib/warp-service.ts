@@ -2,11 +2,12 @@ import type { ClashProtocol, ConfigFormat, BuildParams } from '@/types';
 import type { GenerateRequest, GenerateResult, CloudflareWarpResponse } from '@/types';
 import { generateKeyPair, generateMasqueKeyPair, toBase64 } from './crypto';
 import { registerClient, enableWarp, registerMasqueClient } from './cloudflare-client';
+import { withCloudflareProxy } from './cloudflare-proxy';
 import { resolveAllowedIPs } from '@/config/services-loader';
 import { buildDnsLine, isCommunityDns, DEFAULT_DNS_ID } from '@/config/dns';
 import { buildConfig, buildConfigForQR } from './builders';
 import { pickI1 } from './builders/shared';
-import { generateI1Line } from './quic';
+import { resolveAwgMasks } from './awg-masks';
 import { generateQR, unsupportedQR } from './qr-generator';
 import { getFileName, getFormatInfo, supportsQR } from '@/config/formats';
 import { generateRandomMasqueEndpoint, generateRandomWireGuardEndpoint } from './endpoint-pool';
@@ -39,24 +40,26 @@ export async function generateWarpConfig(req: GenerateRequest): Promise<Generate
         ? generateRandomWireGuardEndpoint()
         : effectiveReq.endpoint,
     };
-    const params = await createBuildParams(requestWithEndpoint, clashProtocol);
-
-    if (format === 'clash' && (clashProtocol === 'masque' || clashProtocol === 'awg_masque')) {
-      const keys = await generateMasqueKeyPair();
-      const registration = await registerMasqueClient(keys.publicKey);
-      const endpoint = effectiveReq.endpointRandom
-        ? generateRandomMasqueEndpoint()
-        : MASQUE_DEFAULT_ENDPOINT;
-      params.masque = {
-        privateKey: keys.privateKey,
-        publicKey: registration.publicKey,
-        clientIPv4: registration.clientIPv4,
-        clientIPv6: registration.clientIPv6,
-        server: endpoint.server,
-        port: endpoint.port,
-        sni: MASQUE_DEFAULT_SNI,
-      };
-    }
+    const params = await withCloudflareProxy(async () => {
+      const params = await createBuildParams(requestWithEndpoint, clashProtocol);
+      if (format === 'clash' && (clashProtocol === 'masque' || clashProtocol === 'awg_masque')) {
+        const keys = await generateMasqueKeyPair();
+        const registration = await registerMasqueClient(keys.publicKey);
+        const endpoint = effectiveReq.endpointRandom
+          ? generateRandomMasqueEndpoint()
+          : MASQUE_DEFAULT_ENDPOINT;
+        params.masque = {
+          privateKey: keys.privateKey,
+          publicKey: registration.publicKey,
+          clientIPv4: registration.clientIPv4,
+          clientIPv6: registration.clientIPv6,
+          server: endpoint.server,
+          port: endpoint.port,
+          sni: MASQUE_DEFAULT_SNI,
+        };
+      }
+      return params;
+    });
 
     const configText = buildConfig(format, params);
 
@@ -109,7 +112,7 @@ async function createBuildParams(req: GenerateRequest, clashProtocol: ClashProto
   const awg = normalizeAwgOptions(req.configFormat === 'xray' || clashProtocol === 'masque' ? undefined : req.awg);
   const usesMask = clashProtocol !== 'masque' && (req.configFormat === 'xray' || awg.protocols.includes('awg20'));
   const domain = usesMask ? sanitizeDomain(req.customI1Domain) : undefined;
-  const i1 = domain && req.configFormat !== 'wiresock' ? await generateI1Line(domain) : pickI1();
+  const masks = await resolveAwgMasks(req.configFormat, usesMask, awg.mask, domain, pickI1);
   const keepalive = normalizeKeepalive(req.persistentKeepalive);
   const base: BuildParams = {
     mtu: normalizeMtu(req.mtu, ipv6),
@@ -125,7 +128,7 @@ async function createBuildParams(req: GenerateRequest, clashProtocol: ClashProto
     dns: buildDnsLine(dnsId, ipv6),
     includeIPv6: ipv6,
     persistentKeepalive: keepalive,
-    i1,
+    ...masks,
     maskDomain: domain,
     clashProtocol,
   };

@@ -2,8 +2,12 @@ const assert = require('node:assert/strict');
 const { test } = require('node:test');
 require('./register-typescript.cjs');
 
-const { defaultAwgOptions, normalizeAwgOptions, normalizeMtu } = require('../lib/awg.ts');
+const { awgOptionsForRequest, defaultAwgOptions, normalizeAwgOptions, normalizeMtu } = require('../lib/awg.ts');
+const { resolveAwgMasks } = require('../lib/awg-masks.ts');
+const { MASKING_DOMAINS } = require('../lib/masking-domains.ts');
+const { buildDnsLine } = require('../config/dns.ts');
 const { buildConfig } = require('../lib/builders/index.ts');
+const captcha = require('../app/api/captcha/challenge/route.api.ts');
 const next = require('../app/api/generate/route.api.ts');
 const worker = require('../worker/api-handler.js');
 const pages = require('../functions/api/generate.js');
@@ -28,6 +32,8 @@ test('all sixteen independent AWG combinations reach every supported builder', (
         : ['Jc =', format === 'wiresock' ? 'Id =' : 'I1 =', 'ContentPaddingAddition =', 'RandomTrailers ='];
       fields.forEach((field, index) => assert.equal(text.includes(field), selected.includes(protocols[index]), `${format} ${selected}: ${field}`));
       assert.match(text, format === 'clash' ? /mtu: 1380/ : /MTU = 1380/);
+      if (format === 'wiresock') assert.equal(text.includes('Ip = quic\nIb = curl\n'), selected.includes('awg20'));
+      if (format === 'clash') assert.equal(text.includes('    version: 3'), selected.includes('awg30') || selected.includes('awg31'));
       if (!selected.length) assert.ok(!text.includes('amnezia-wg-option'));
     }
   }
@@ -43,6 +49,53 @@ test('presets, custom values, disabled parameters and AWG 3.1 flags', () => {
   assert.match(text, /DisableCookies = on/);
   assert.ok(!normalizeAwgOptions({ ...input, disableCookies: false }).protocols.includes('awg31'));
   assert.doesNotThrow(() => normalizeAwgOptions({ ...input, protocols: [], ranges: { rekeyTimeout: 'bad' }, junk: { jc: 'bad' } }));
+});
+
+test('default and second junk presets export the requested values', () => {
+  const second = normalizeAwgOptions({ ...defaultAwgOptions(), junkPreset: '16_40_70' });
+  for (const [awg, [jc, jmin, jmax]] of [[undefined, [6, 10, 50]], [second, [16, 40, 70]]]) {
+    const params = { ...fixture, awg };
+    for (const format of ['wireguard', 'wiresock']) {
+      assert.ok(buildConfig(format, params).includes(`Jc = ${jc}\nJmin = ${jmin}\nJmax = ${jmax}\n`));
+    }
+    assert.ok(buildConfig('clash', params).includes(`    jc: ${jc}\n    jmin: ${jmin}\n    jmax: ${jmax}\n`));
+    const throne = new URL(buildConfig('throne', params)).searchParams;
+    assert.deepEqual(['junk_packet_count', 'junk_packet_min_size', 'junk_packet_max_size'].map(key => throne.get(key)), [jc, jmin, jmax].map(String));
+  }
+});
+
+test('browser requests send explicit junk values with a compatible preset key', () => {
+  const defaults = defaultAwgOptions();
+  assert.deepEqual(awgOptionsForRequest(defaults), { ...defaults, junk: { jc: 6, jmin: 10, jmax: 50 } });
+
+  const second = { ...defaults, junkPreset: '16_40_70', junk: { jc: '', jmin: '45' } };
+  assert.deepEqual(awgOptionsForRequest(second), { ...defaults, junk: { jc: 16, jmin: 45, jmax: 70 } });
+});
+
+test('mask selection and mixed Clash exports preserve each profile and custom domain', async () => {
+  const options = normalizeAwgOptions({ ...defaultAwgOptions(), protocols });
+  const resolve = (format, selection, domain) => resolveAwgMasks(format, true, selection, domain, () => fixture.i1);
+  const fixed = await resolve('wireguard', 'fixed');
+  const sip = await resolve('wireguard', 'sip');
+  assert.match(sip.i1, /^I1 = <b 0x494e56495445[0-9a-f]+>\nI2 = <b 0x534950[0-9a-f]+>$/);
+  const random = await resolve('wireguard', 'random');
+  assert.match(random.i1, /^I1 = <b 0x[0-9a-f]+>$/);
+  assert.notEqual(fixed.i1, random.i1);
+  assert.equal(MASKING_DOMAINS.length, 38);
+  const masks = await resolve('clash');
+  assert.deepEqual(masks.clashMasks.map(({ mask }) => mask.includes('I2 =')), [false, false, true]);
+  const yaml = buildConfig('clash', { ...fixture, awg: options, ...masks });
+  for (const profile of masks.clashMasks) {
+    assert.ok(yaml.includes('- name: "' + profile.name + '"'));
+    assert.ok(yaml.includes('    - "' + profile.name + '"'));
+  }
+  assert.equal(yaml.match(/    version: 3/g).length, 3);
+  assert.match(yaml, /    i2: <b 0x534950/);
+  const custom = await resolve('clash', 'sip', 'example.com');
+  assert.equal(custom.clashMasks, undefined);
+  assert.match(custom.i1, /^I1 = <b 0x[0-9a-f]+>$/);
+  assert.equal((await resolve('xray')).i1, fixture.i1);
+  assert.deepEqual(await resolveAwgMasks('clash', false, undefined, undefined, () => fixture.i1), { i1: '' });
 });
 
 test('invalid active AWG values and MTU are rejected', () => {
@@ -125,6 +178,19 @@ test('three API implementations export the selected settings with controlled Clo
           }
         }
       }
+      for (const dnsId of ['bezmezhau', 'geodema', 'quad9', 'mafioznik', 'malw', 'geohide']) {
+        const body = { configFormat: 'wireguard', deviceType: 'awg15', siteMode: 'all', selectedServices: [],
+          endpoint: fixture.endpoint, dnsId, ipv6: true, ...(dnsId === 'geodema' ? {} : { awg: { ...defaultAwgOptions(), mask: 'sip' } }) };
+        const request = new Request('http://localhost/api/generate', { method: 'POST', body: JSON.stringify(body) });
+        const response = backend === next ? await next.POST(request) : await backend.onRequestPost({ request, env: {} });
+        const result = await response.json();
+        assert.equal(response.status, 200, JSON.stringify(result));
+        const text = Buffer.from(result.content.configBase64, 'base64').toString('utf8');
+        assert.ok(text.includes('DNS = ' + buildDnsLine(dnsId, true) + '\n'));
+        if (dnsId === 'bezmezhau') assert.match(text, /^DNS = 143\.20\.64\.55, 31\.58\.216\.201$/m);
+        if (dnsId !== 'geodema') assert.match(text, /^I2 = <b 0x534950/m);
+        assert.match(text, /Jc = 6\nJmin = 10\nJmax = 50/);
+      }
       if (backend !== next) {
         const before = requests;
         const response = await backend.onRequestPost({ request: new Request('http://localhost/api/generate', { method: 'POST', body: JSON.stringify({ awg: { ...defaultAwgOptions(), protocols: ['invalid'] } }) }), env: {} });
@@ -133,4 +199,46 @@ test('three API implementations export the selected settings with controlled Clo
       }
     }
   } finally { global.fetch = previousFetch; }
+});
+
+test('public Next API accepts new origins and still requires ALTCHA', async t => {
+  const previousSecret = process.env.ALTCHA_HMAC_SECRET;
+  process.env.ALTCHA_HMAC_SECRET = 'local-test-altcha-secret';
+  t.after(() => {
+    if (previousSecret === undefined) delete process.env.ALTCHA_HMAC_SECRET;
+    else process.env.ALTCHA_HMAC_SECRET = previousSecret;
+  });
+
+  const challengeUrl = 'https://api.example/api/captcha/challenge';
+  const generateUrl = 'https://api.example/api/generate';
+  const origin = 'https://new-generator.example';
+  const preflightHeaders = {
+    Origin: origin,
+    'Access-Control-Request-Method': 'POST',
+    'Access-Control-Request-Headers': 'Content-Type',
+  };
+  for (const [route, url] of [[captcha, challengeUrl], [next, generateUrl]]) {
+    const response = await route.OPTIONS(new Request(url, { method: 'OPTIONS', headers: preflightHeaders }));
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('Access-Control-Allow-Origin'), '*');
+    assert.equal(response.headers.get('Access-Control-Allow-Credentials'), null);
+    assert.equal(response.headers.get('Access-Control-Allow-Methods'), 'POST, OPTIONS');
+    assert.equal(response.headers.get('Access-Control-Allow-Headers'), 'Content-Type');
+  }
+
+  const challenge = await captcha.POST(new Request(challengeUrl, { method: 'POST', headers: { Origin: origin } }));
+  assert.equal(challenge.status, 200);
+  assert.equal(challenge.headers.get('Access-Control-Allow-Origin'), '*');
+  assert.equal(challenge.headers.get('Cache-Control'), 'no-store');
+  assert.ok((await challenge.json()).signature);
+
+  const generation = await next.POST(new Request(generateUrl, {
+    method: 'POST',
+    headers: { Origin: origin, 'Content-Type': 'application/json' },
+    body: '{}',
+  }));
+  assert.equal(generation.status, 400);
+  assert.equal(generation.headers.get('Access-Control-Allow-Origin'), '*');
+  assert.equal(generation.headers.get('Cache-Control'), 'no-store');
+  assert.equal((await generation.json()).success, false);
 });
